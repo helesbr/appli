@@ -6,7 +6,7 @@ const path = require('node:path');
 const { loadServer } = require('../test-support/fake-mongo');
 
 const PASSWORD = 'mot-de-passe-test';
-const EXPORT_KEY = 'cle-export-test-0123456789abcdefghij';
+const EXPORT_TOKEN = 'cle-export-test-0123456789abcdefghij';
 const realWebPush = require('web-push');
 const vapid = realWebPush.generateVAPIDKeys();
 const pushes = [];
@@ -53,7 +53,7 @@ test.before(async () => {
       QSTASH_TOKEN: ' QSTASH_TOKEN="jeton-test"\n',
       QSTASH_URL: `http://127.0.0.1:${qstash.address().port}`,
       PUBLIC_URL: 'https://exemple.test',
-      EXPORT_KEY: EXPORT_KEY
+      EXPORT_TOKEN: EXPORT_TOKEN
     }
   });
   ({ collections, state } = loaded);
@@ -301,18 +301,50 @@ test('export JSON complet et CSV lisible, sans formule exécutable', async () =>
   assert.strictEqual(line, `2026-05-01;'=HACK();non;simple;"Tirage; poulie";60;1;10;10;50.5;oui;`);
 });
 
-test('la clé d\'export ouvre seulement la lecture de l\'export', async () => {
-  const withKey = (method, url, key = EXPORT_KEY) => fetch(base + url, { method, headers: { 'X-Export-Key': key } });
-  const res = await withKey('GET', '/api/export');
-  assert.strictEqual(res.status, 200);
-  assert.ok(Array.isArray((await res.json()).sessions));
-  assert.strictEqual((await withKey('GET', '/api/export?format=csv')).status, 200);
-
-  assert.strictEqual((await withKey('GET', '/api/export', 'mauvaise-cle-0123456789abcdefghijkl')).status, 401);
-  for (const url of ['/api/sessions', '/api/templates', '/api/devices', '/api/top-perfs']) {
-    assert.strictEqual((await withKey('GET', url)).status, 401, url);
+test('la clé d\'export ouvre seulement la lecture des séances', async () => {
+  const token = await login();
+  for (const date of ['2026-06-03', '2026-06-01']) {
+    await call('POST', '/api/sessions', { token, body: { date, name: 'Export ' + date, blocks: [] } });
   }
-  assert.strictEqual((await withKey('POST', '/api/devices/logout-all')).status, 401);
+  await call('POST', '/api/sessions', { token, body: { date: '2026-06-02', name: 'Footing export', kind: 'run', blocks: [], run: { type: 'footing', distanceKm: 8 } } });
+  const before = (await (await call('GET', '/api/sessions', { token })).json()).length;
+  const get = (url, headers = {}) => fetch(base + url, { headers });
+
+  // Sans clé, mauvaise clé, clé vide : refusé
+  assert.strictEqual((await get('/api/export')).status, 401);
+  assert.strictEqual((await get('/api/export?token=mauvaise-cle-0123456789abcdefghijkl')).status, 401);
+  assert.strictEqual((await get('/api/export', { 'x-export-token': 'mauvaise-cle-0123456789abcdefghijkl' })).status, 401);
+  assert.strictEqual((await get('/api/export?token=')).status, 401);
+
+  // Bonne clé, en paramètre ou en en-tête
+  for (const res of [await get('/api/export?token=' + EXPORT_TOKEN), await get('/api/export', { 'x-export-token': EXPORT_TOKEN })]) {
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.headers.get('cache-control'), 'no-store');
+    const body = await res.json();
+    assert.deepStrictEqual(Object.keys(body).sort(), ['exportedAt', 'sessions']);
+    assert.ok(!Number.isNaN(Date.parse(body.exportedAt)));
+    assert.strictEqual(body.sessions.length, before);
+    assert.ok(body.sessions.every(s => !('_id' in s)));
+    const dates = body.sessions.map(s => s.date);
+    assert.deepStrictEqual(dates, [...dates].sort());
+    assert.ok(body.sessions.some(s => s.kind === 'run' && s.name === 'Footing export'));
+  }
+
+  // La clé n'ouvre rien d'autre, et ne permet ni d'écrire ni de supprimer
+  for (const url of ['/api/sessions', '/api/templates', '/api/devices', '/api/top-perfs', '/api/strava']) {
+    assert.strictEqual((await get(url, { 'x-export-token': EXPORT_TOKEN })).status, 401, url);
+    assert.strictEqual((await get(url + '?token=' + EXPORT_TOKEN)).status, 401, url);
+  }
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    const res = await fetch(base + '/api/export?token=' + EXPORT_TOKEN, { method, headers: { 'x-export-token': EXPORT_TOKEN } });
+    assert.ok([401, 404].includes(res.status), method);
+  }
+  assert.strictEqual((await fetch(base + '/api/devices/logout-all', { method: 'POST', headers: { 'x-export-token': EXPORT_TOKEN } })).status, 401);
+  assert.strictEqual((await (await call('GET', '/api/sessions', { token })).json()).length, before);
+
+  // L'export des Réglages (connecté) fonctionne toujours, avec les modèles
+  const app = await (await call('GET', '/api/export', { token })).json();
+  assert.ok(Array.isArray(app.sessions) && Array.isArray(app.templates));
 });
 
 test('notification : programmée via QStash, envoyée une fois, annulable et remplaçable', async () => {

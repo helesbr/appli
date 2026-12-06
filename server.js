@@ -502,17 +502,37 @@ app.post('/api/strava/webhook', async (req, res) => {
   }
 });
 
-// Clé d'export (variable EXPORT_KEY, 32 caractères minimum) : permet à une tâche automatique
-// de lire l'export sans se connecter. Elle n'ouvre que GET /api/export, en lecture seule.
-const EXPORT_KEY = (process.env.EXPORT_KEY || '').trim();
-function hasExportKey(req) {
-  const key = (req.get('X-Export-Key') || '').trim();
-  return EXPORT_KEY.length >= 32 && key !== '' && req.method === 'GET' && req.path === '/export' && safeEqual(key, EXPORT_KEY);
+// --- EXPORT AUTOMATIQUE (lecture seule) ---
+// Clé EXPORT_TOKEN (32 caractères minimum), distincte du mot de passe : une tâche automatique
+// lit les séances sans la connexion quotidienne. Clé dans l'en-tête x-export-token (conseillé)
+// ou dans ?token=. Sans clé, la requête suit le chemin normal (export des Réglages, connexion requise).
+const EXPORT_TOKEN = (process.env.EXPORT_TOKEN || '').trim();
+function exportTokenFrom(req) {
+  const header = req.get('x-export-token');
+  if (header !== undefined) return String(header).trim();
+  return typeof req.query.token === 'string' ? req.query.token.trim() : null;
 }
+// Toutes les séances (muscu et course sont dans la même collection), sans _id, par date croissante
+async function sessionsForExport() {
+  const sessions = await sessionsCol.find({}, NO_ID).toArray();
+  return sessions.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+}
+app.get('/api/export', async (req, res, next) => {
+  const token = exportTokenFrom(req);
+  if (token === null) return next();
+  res.setHeader('Cache-Control', 'no-store');
+  if (EXPORT_TOKEN.length < 32 || !token || !safeEqual(token, EXPORT_TOKEN)) {
+    return res.status(401).json({ error: 'Clé d\'export invalide', code: 'UNAUTHORIZED' });
+  }
+  try {
+    res.json({ exportedAt: new Date().toISOString(), sessions: await sessionsForExport() });
+  } catch (e) {
+    next(e);
+  }
+});
 
 app.use('/api', async (req, res, next) => {
   try {
-    if (hasExportKey(req)) return next();
     const token = (req.get('Authorization') || '').replace(/^Bearer\s+/i, '');
     req.device = await authenticate(token);
     if (!req.device) return res.status(401).json({ error: 'Non autorisé', code: 'UNAUTHORIZED' });
@@ -961,7 +981,7 @@ function sessionsToCsv(sessions) {
 }
 
 app.get('/api/export', route(async (req, res) => {
-  const sessions = await sessionsCol.find({}, NO_ID).toArray();
+  const sessions = await sessionsForExport();
   const stamp = new Date().toISOString().slice(0, 10);
   res.setHeader('Cache-Control', 'no-store');
   if (req.query.format === 'csv') {
